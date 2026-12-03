@@ -220,12 +220,32 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
   const [overPct, setOverPct] = useState(String(settings?.overProductionAlertPct ?? 10));
   const [planRev, setPlanRev] = useState(settings?.activePlanRev ?? 'REV.02');
   const [planPeriod, setPlanPeriod] = useState(settings?.planPeriodLabel ?? '30-06 ธันวาคม 2569');
+  const [injRatio, setInjRatio] = useState(String(settings?.injMachinesPerOperator ?? 2));
+  const [blowRatio, setBlowRatio] = useState(String(settings?.blowMachinesPerOperator ?? 1));
+  const [tfRatio, setTfRatio] = useState(String(settings?.tfMachinesPerOperator ?? 1));
+  const [requireSetter, setRequireSetter] = useState(
+    settings?.requireMoldSetterPerShift !== false
+  );
 
   useEffect(() => {
     if (initialTab) {
       setTab(initialTab);
     }
   }, [initialTab]);
+
+  useEffect(() => {
+    if (settings) {
+      setShiftHours(String(settings.defaultShiftHours ?? 12));
+      setAutoBom(Boolean(settings.autoDeductPreformBom));
+      setOverPct(String(settings.overProductionAlertPct ?? 10));
+      setPlanRev(settings.activePlanRev ?? 'REV.02');
+      setPlanPeriod(settings.planPeriodLabel ?? '30-06 ธันวาคม 2569');
+      setInjRatio(String(settings.injMachinesPerOperator ?? 2));
+      setBlowRatio(String(settings.blowMachinesPerOperator ?? 1));
+      setTfRatio(String(settings.tfMachinesPerOperator ?? 1));
+      setRequireSetter(settings.requireMoldSetterPerShift !== false);
+    }
+  }, [settings]);
 
   useEffect(() => {
     setSearch('');
@@ -653,6 +673,9 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
         category: 'เม็ดพลาสติก',
         unit: 'กก.',
         minStock: 0,
+        leadTimeDays: 7,
+        moq: 0,
+        safetyBufferDays: 2,
         supplier: '',
         note: '',
         isActive: true,
@@ -1326,6 +1349,9 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     const now = new Date().toISOString();
+    const injVal = Math.max(1, Number(injRatio) || 2);
+    const blowVal = Math.max(1, Number(blowRatio) || 1);
+    const tfVal = Math.max(1, Number(tfRatio) || 1);
     await db.settings.put({
       id: 'default',
       defaultShiftHours: Math.max(1, Number(shiftHours) || 12),
@@ -1335,6 +1361,10 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
       activePlanRev: planRev.trim() || 'REV.02',
       planPeriodLabel: planPeriod.trim() || '30-06 ธันวาคม 2569',
       holidays: holidays.filter((h) => !h.isDeleted).map((h) => h.date),
+      injMachinesPerOperator: injVal,
+      blowMachinesPerOperator: blowVal,
+      tfMachinesPerOperator: tfVal,
+      requireMoldSetterPerShift: requireSetter,
       updatedAt: now,
     });
     await addAuditLog({
@@ -1343,7 +1373,7 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
       entityType: 'AppSettings',
       entityId: 'default',
       sheetName: 'ตั้งค่าระบบ',
-      detail: `บันทึกการตั้งค่า: ${shiftHours} ชม./กะ, ตัดพรีฟอร์ม BOM=${autoBom ? 'เปิด' : 'ปิด'}, แจ้งเตือนผลิตเกิน=${overPct}%`,
+      detail: `บันทึกการตั้งค่า: ${shiftHours} ชม./กะ, ตัดพรีฟอร์ม BOM=${autoBom ? 'เปิด' : 'ปิด'}, แจ้งเตือนผลิตเกิน=${overPct}%, อัตราคุมเครื่อง ฉีด 1:${injVal} เป่า 1:${blowVal} แก้ว 1:${tfVal}`,
     });
     setFeedback({ ok: true, text: 'บันทึกการตั้งค่าระบบเรียบร้อยแล้ว' });
     await onRefresh();
@@ -1614,7 +1644,43 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
             </div>
           </div>
 
-          <div className="border border-slate-200 bg-slate-50 p-3 rounded-sm">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-slate-200 pt-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">เครื่องฉีดต่อพนักงาน 1 คน (IP/IO)</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={injRatio}
+                onChange={(e) => setInjRatio(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-sm font-mono-num"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">เครื่องเป่าต่อพนักงาน 1 คน (AB/IB/B)</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={blowRatio}
+                onChange={(e) => setBlowRatio(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-sm font-mono-num"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">เครื่องแก้วต่อพนักงาน 1 คน (TF)</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={tfRatio}
+                onChange={(e) => setTfRatio(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-sm font-mono-num"
+              />
+            </div>
+          </div>
+
+          <div className="border border-slate-200 bg-slate-50 p-3 rounded-sm space-y-2">
             <label className="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -1629,6 +1695,17 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                 <div className="text-[11px] text-slate-500 mt-0.5">
                   ค่าเริ่มต้นปิดไว้เพื่อป้องกันการหักซ้ำกับไฟล์ใบเบิก (File B)
                 </div>
+              </div>
+            </label>
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={requireSetter}
+                onChange={(e) => setRequireSetter(e.target.checked)}
+                className="mt-0.5"
+              />
+              <div className="text-xs font-semibold text-slate-900">
+                บังคับตรวจว่าต้องมีช่างตั้งแม่พิมพ์ / หัวหน้ากะอย่างน้อย 1 คนต่อกะผลิต
               </div>
             </label>
           </div>
@@ -1886,6 +1963,9 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                       {renderSortHeader('category', 'ประเภท')}
                       {renderSortHeader('unit', 'หน่วย')}
                       {renderSortHeader('minStock', 'สต๊อกขั้นต่ำ', true)}
+                      {renderSortHeader('leadTimeDays', 'Lead Time (วัน)', true)}
+                      {renderSortHeader('moq', 'MOQ', true)}
+                      {renderSortHeader('safetyBufferDays', 'Buffer (วัน)', true)}
                       {renderSortHeader('supplier', 'ผู้จำหน่าย')}
                       {renderSortHeader('note', 'หมายเหตุ')}
                     </>
@@ -2240,6 +2320,48 @@ export const MasterDataView: React.FC<MasterDataViewProps> = ({
                               />
                             ) : (
                               formatNum(row.minStock)
+                            )}
+                          </td>
+                          <td className="px-2 py-1.5 text-right font-mono-num">
+                            {isEd ? (
+                              <input
+                                type="number"
+                                min={0}
+                                aria-label="Lead Time (วัน)"
+                                value={val.leadTimeDays ?? 7}
+                                onChange={(e) => updateDraftField({ leadTimeDays: Number(e.target.value) })}
+                                className={`${inputCls} text-right`}
+                              />
+                            ) : (
+                              formatNum(row.leadTimeDays ?? 7)
+                            )}
+                          </td>
+                          <td className="px-2 py-1.5 text-right font-mono-num">
+                            {isEd ? (
+                              <input
+                                type="number"
+                                min={0}
+                                aria-label="MOQ"
+                                value={val.moq ?? 0}
+                                onChange={(e) => updateDraftField({ moq: Number(e.target.value) })}
+                                className={`${inputCls} text-right`}
+                              />
+                            ) : (
+                              formatNum(row.moq ?? 0)
+                            )}
+                          </td>
+                          <td className="px-2 py-1.5 text-right font-mono-num">
+                            {isEd ? (
+                              <input
+                                type="number"
+                                min={0}
+                                aria-label="Buffer (วัน)"
+                                value={val.safetyBufferDays ?? 2}
+                                onChange={(e) => updateDraftField({ safetyBufferDays: Number(e.target.value) })}
+                                className={`${inputCls} text-right`}
+                              />
+                            ) : (
+                              formatNum(row.safetyBufferDays ?? 2)
                             )}
                           </td>
                           <td className="px-2 py-1.5">

@@ -9,12 +9,15 @@ import {
   DatabaseBackup,
   Download,
   FileUp,
+  Layers,
   LayoutDashboard,
   Loader2,
   Menu,
   PackageCheck,
   Search,
   Settings2,
+  TrendingDown,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -29,6 +32,7 @@ import type {
   Machine,
   MasterTabKey,
   Mold,
+  NavTab,
   PlanRevisionSnapshot,
   Product,
   ProductionOrder,
@@ -59,19 +63,23 @@ import { MorningDashboard } from './components/MorningDashboard';
 import { ScheduleView } from './components/ScheduleView';
 import { OrdersView } from './components/OrdersView';
 import { StockView } from './components/StockView';
+import { BomMrpView } from './components/BomMrpView';
+import { StockForecastView } from './components/StockForecastView';
+import { WorkforceRosterView } from './components/WorkforceRosterView';
 import { ImportWizardView } from './components/ImportWizardView';
 import { MasterDataView } from './components/MasterDataView';
 import { ReportsAndAuditView } from './components/ReportsAndAuditView';
 import { SupabaseSettingsModal } from './components/SupabaseSettingsModal';
 import { ORDER_STATUS_META } from './components/ErpBadges';
 
-type NavTab = 'dashboard' | 'schedule' | 'orders' | 'stock' | 'import' | 'master' | 'reports';
-
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'dashboard', label: 'แดชบอร์ดเช้า', icon: LayoutDashboard },
   { id: 'schedule', label: 'แผนการผลิต', icon: CalendarClock },
   { id: 'orders', label: 'ใบสั่งผลิต', icon: ClipboardList },
-  { id: 'stock', label: 'สต๊อกสินค้า', icon: PackageCheck },
+  { id: 'stock', label: 'คลัง RM / FG', icon: PackageCheck },
+  { id: 'bom_mrp', label: 'สูตร BOM & แผนสั่งซื้อ', icon: Layers },
+  { id: 'forecast', label: 'พยากรณ์วันสต็อกหมด', icon: TrendingDown },
+  { id: 'workforce_roster', label: 'คิวเครื่อง & กำลังคน', icon: Users },
   { id: 'import', label: 'นำเข้าข้อมูล', icon: FileUp },
   { id: 'master', label: 'ข้อมูลหลัก', icon: Settings2 },
   { id: 'reports', label: 'รายงานและสำรองข้อมูล', icon: BarChart3 },
@@ -555,6 +563,11 @@ export default function App() {
               ledger={ledger}
               orders={activeOrders}
               importBatches={importBatches}
+              colors={colors.filter((c) => !c.isDeleted)}
+              machines={activeMachines}
+              holidays={holidays.filter((h) => !h.isDeleted)}
+              workforce={workforce.filter((w) => !w.isDeleted)}
+              settings={settings}
               onNavigate={(t) => {
                 if (t === 'master') setMasterHealthFilter('NONE');
                 setActiveTab(t);
@@ -573,6 +586,9 @@ export default function App() {
               warehouses={activeWarehouses}
               ledger={ledger}
               settings={settings}
+              molds={molds.filter((m) => !m.isDeleted)}
+              runModes={runModes.filter((r) => !r.isDeleted)}
+              holidays={holidays.filter((h) => !h.isDeleted)}
               onRefresh={refreshAll}
             />
           )}
@@ -583,6 +599,15 @@ export default function App() {
               machines={activeMachines}
               products={activeProducts}
               revisions={revisions}
+              warehouses={activeWarehouses}
+              rawMaterials={rawMaterials.filter((r) => !r.isDeleted)}
+              bomItems={bomItems.filter((b) => !b.isDeleted)}
+              resinFormulas={resinFormulas.filter((r) => !r.isDeleted)}
+              colors={colors.filter((c) => !c.isDeleted)}
+              molds={molds.filter((m) => !m.isDeleted)}
+              runModes={runModes.filter((r) => !r.isDeleted)}
+              holidays={holidays.filter((h) => !h.isDeleted)}
+              ledger={ledger}
               onRefresh={refreshAll}
             />
           )}
@@ -590,8 +615,51 @@ export default function App() {
           {activeTab === 'stock' && (
             <StockView
               products={activeProducts}
+              rawMaterials={rawMaterials.filter((r) => !r.isDeleted)}
               warehouses={activeWarehouses}
               ledger={ledger}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {activeTab === 'bom_mrp' && (
+            <BomMrpView
+              products={activeProducts}
+              rawMaterials={rawMaterials.filter((r) => !r.isDeleted)}
+              bomItems={bomItems.filter((b) => !b.isDeleted)}
+              resinFormulas={resinFormulas.filter((r) => !r.isDeleted)}
+              colors={colors.filter((c) => !c.isDeleted)}
+              warehouses={activeWarehouses}
+              ledger={ledger}
+              orders={activeOrders}
+              holidays={holidays.filter((h) => !h.isDeleted)}
+              onNavigate={setActiveTab}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {activeTab === 'forecast' && (
+            <StockForecastView
+              products={activeProducts}
+              rawMaterials={rawMaterials.filter((r) => !r.isDeleted)}
+              warehouses={activeWarehouses}
+              ledger={ledger}
+              orders={activeOrders}
+              molds={molds.filter((m) => !m.isDeleted)}
+              machines={activeMachines}
+              runModes={runModes.filter((r) => !r.isDeleted)}
+              holidays={holidays.filter((h) => !h.isDeleted)}
+              onRefresh={refreshAll}
+            />
+          )}
+
+          {activeTab === 'workforce_roster' && (
+            <WorkforceRosterView
+              workforce={workforce.filter((w) => !w.isDeleted)}
+              machines={activeMachines}
+              orders={activeOrders}
+              holidays={holidays.filter((h) => !h.isDeleted)}
+              settings={settings}
               onRefresh={refreshAll}
             />
           )}

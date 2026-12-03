@@ -326,7 +326,7 @@ export const SupabaseSettingsModal: React.FC<SupabaseSettingsModalProps> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#991B1B] hover:bg-red-900 text-white rounded text-xs font-semibold"
                   >
                     {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedSql ? 'คัดลอกแล้ว!' : 'คัดลอก SQL Script'}
+                    {copiedSql ? 'คัดลอกแล้ว!' : 'คัดลอก SQL Script (รวม Migration)'}
                   </button>
                 </div>
               </div>

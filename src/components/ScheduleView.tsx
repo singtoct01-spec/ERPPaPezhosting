@@ -19,21 +19,28 @@ import {
 import { addDays, differenceInHours, format, parseISO } from 'date-fns';
 import type {
   AppSettings,
+  FactoryHoliday,
   Machine,
   MachineGroup,
+  Mold,
   Product,
   ProductionOrder,
+  RunMode,
   StockLedger,
   Warehouse,
 } from '../types/erp';
 import {
   cascadeMachineQueue,
+  checkCandidateMoldConflict,
+  detectMoldConflicts,
   getOrderDiffHours,
   recalculateOrderEnd,
 } from '../domain/scheduling';
 import { computeMaterialShortages, computeStockBalances } from '../domain/stock';
 import {
   addAuditLog,
+  closeOrCutProductionOrder,
+  confirmProductionOrderWithReservation,
   db,
   recordDailyProductionEntry,
 } from '../db/database';
@@ -48,6 +55,9 @@ interface ScheduleViewProps {
   warehouses: Warehouse[];
   ledger: StockLedger[];
   settings: AppSettings | null;
+  molds?: Mold[];
+  runModes?: RunMode[];
+  holidays?: FactoryHoliday[];
   onRefresh: () => Promise<void>;
 }
 
@@ -69,6 +79,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   warehouses,
   ledger,
   settings,
+  molds = [],
+  runModes = [],
+  holidays = [],
   onRefresh,
 }) => {
   const [viewMode, setViewMode] = useState<'GANTT' | 'TABLE'>('GANTT');
@@ -78,18 +91,33 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const [selectedOrder, setSelectedOrder] = useState<ProductionOrder | null>(null);
   const [logModalOrder, setLogModalOrder] = useState<ProductionOrder | null>(null);
   const [cutModalOrder, setCutModalOrder] = useState<ProductionOrder | null>(null);
+  const [scheduleAlert, setScheduleAlert] = useState<string | null>(null);
 
   // Daily production log form state
   const [logDate, setLogDate] = useState('2026-12-01');
   const [logShift, setLogShift] = useState<'DAY' | 'NIGHT'>('DAY');
   const [logQty, setLogQty] = useState('');
+  const [logScrapQty, setLogScrapQty] = useState('0');
   const [logCt, setLogCt] = useState('');
+  const [logSourceWarehouse, setLogSourceWarehouse] = useState('wh-new');
   const [logWarehouse, setLogWarehouse] = useState('wh-new');
   const [logNote, setLogNote] = useState('');
 
   // Cut-off modal state
   const [cutReason, setCutReason] = useState('');
   const [createRemainderOrder, setCreateRemainderOrder] = useState(true);
+
+  const schedOptions = useMemo(
+    () => ({ holidays, runModes, molds, products }),
+    [holidays, runModes, molds, products]
+  );
+
+  const holidayMap = useMemo(
+    () => new Map(holidays.filter((h) => !h.isDeleted).map((h) => [h.date, h.name])),
+    [holidays]
+  );
+
+  const moldConflicts = useMemo(() => detectMoldConflicts(orders), [orders]);
 
   const balances = useMemo(
     () => computeStockBalances(products, warehouses, ledger),
@@ -161,7 +189,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     const reseqMap = new Map(reseq.map((x) => [x.id, x]));
     const updatedAll = cascadeMachineQueue(
       orders.map((o) => reseqMap.get(o.id) ?? o),
-      order.machineCode
+      order.machineCode,
+      undefined,
+      schedOptions
     );
     await db.productionOrders.bulkPut(updatedAll);
     await addAuditLog({
@@ -178,7 +208,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     let next = [...orders];
     const machineCodes = Array.from(new Set(orders.map((o) => o.machineCode)));
     for (const mc of machineCodes) {
-      next = cascadeMachineQueue(next, mc);
+      next = cascadeMachineQueue(next, mc, undefined, schedOptions);
     }
     await db.productionOrders.bulkPut(next);
     await addAuditLog({
@@ -186,7 +216,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       action: 'CASCADE_ALL_QUEUES',
       entityType: 'System',
       entityId: 'schedule',
-      detail: 'คำนวณกำหนดแล้วเสร็จและเลื่อนคิวอัตโนมัติทั้งโรงงาน',
+      detail: 'คำนวณกำหนดแล้วเสร็จและเลื่อนคิวอัตโนมัติทั้งโรงงาน (ข้ามวันหยุด 14_วันหยุด)',
     });
     await onRefresh();
   };
@@ -195,14 +225,26 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     order: ProductionOrder,
     patch: Partial<ProductionOrder>
   ) => {
-    const merged = recalculateOrderEnd({
-      ...order,
-      ...patch,
-      updatedAt: new Date().toISOString(),
-    });
+    setScheduleAlert(null);
+    const merged = recalculateOrderEnd(
+      {
+        ...order,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      },
+      undefined,
+      schedOptions
+    );
+    const conflict = checkCandidateMoldConflict(merged, orders);
+    if (conflict) {
+      setScheduleAlert(conflict.message);
+      return;
+    }
     const nextOrders = cascadeMachineQueue(
       orders.map((o) => (o.id === order.id ? merged : o)),
-      order.machineCode
+      order.machineCode,
+      undefined,
+      schedOptions
     );
     await db.productionOrders.bulkPut(nextOrders);
     await addAuditLog({
@@ -218,22 +260,34 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     await onRefresh();
   };
 
+  const openLogModalForOrder = (ord: ProductionOrder) => {
+    setLogModalOrder(ord);
+    setLogQty('');
+    setLogScrapQty('0');
+    setLogSourceWarehouse(ord.sourceWarehouseId || 'wh-new');
+    setLogWarehouse(ord.destWarehouseId || 'wh-new');
+  };
+
   const handleLogProductionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!logModalOrder) return;
     const qty = Number(logQty);
+    const scrap = Math.max(0, Number(logScrapQty) || 0);
     if (!Number.isFinite(qty) || qty <= 0) return;
     await recordDailyProductionEntry({
       orderId: logModalOrder.id,
       date: logDate,
       shift: logShift,
       producedQty: qty,
+      scrapQty: scrap,
       ctActual: logCt ? Number(logCt) : null,
       warehouseId: logWarehouse,
+      sourceWarehouseId: logSourceWarehouse,
       note: logNote,
     });
     setLogModalOrder(null);
     setLogQty('');
+    setLogScrapQty('0');
     setLogCt('');
     setLogNote('');
     await onRefresh();
@@ -242,54 +296,36 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const handleCutOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cutModalOrder || !cutReason.trim()) return;
-    const now = new Date().toISOString();
-    const cutOrd: ProductionOrder = {
-      ...cutModalOrder,
-      status: 'CUT',
-      rawStatusText: 'ตัดจบ',
+    await closeOrCutProductionOrder({
+      orderId: cutModalOrder.id,
+      targetStatus: 'CUT',
       cutReason: cutReason.trim(),
-      remark: `${cutModalOrder.remark ? cutModalOrder.remark + ' | ' : ''}ตัดจบ: ${cutReason.trim()}`,
-      updatedAt: now,
-    };
-
-    const nextOrders = [...orders.map((o) => (o.id === cutOrd.id ? cutOrd : o))];
-    const shortfall = Math.max(0, cutModalOrder.targetQty - cutModalOrder.producedQty);
-    if (createRemainderOrder && shortfall > 0) {
-      const maxSeq = Math.max(
-        0,
-        ...orders.filter((o) => o.machineCode === cutModalOrder.machineCode).map((o) => o.seq)
-      );
-      nextOrders.push({
-        ...cutModalOrder,
-        id: `ord-rem-${Date.now().toString(36)}`,
-        jobNo: `${cutModalOrder.jobNo}-R`,
-        seq: maxSeq + 1,
-        targetQty: shortfall,
-        producedQty: 0,
-        remainingQty: -shortfall,
-        status: 'PLANNED',
-        rawStatusText: '',
-        plannedStart: cutModalOrder.plannedEnd,
-        plannedEnd: cutModalOrder.plannedEnd,
-        remark: `ผลิตยอดค้างต่อจาก ${cutModalOrder.jobNo} (${cutReason.trim()})`,
-        isInsert: true,
-        isLocked: false,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-
-    const cascaded = cascadeMachineQueue(nextOrders, cutModalOrder.machineCode);
-    await db.productionOrders.bulkPut(cascaded);
-    await addAuditLog({
-      actor: 'เจ้าหน้าที่วางแผนผลิต',
-      action: 'CUT_ORDER',
-      entityType: 'ProductionOrder',
-      entityId: cutModalOrder.id,
-      detail: `ตัดจบใบสั่ง ${cutModalOrder.jobNo} (ค้าง ${formatNum(shortfall)}) เหตุผล: ${cutReason.trim()}`,
+      createRemainderOrder,
     });
     setCutModalOrder(null);
     setCutReason('');
+    await onRefresh();
+  };
+
+  const handleQuickConfirmOrder = async (ord: ProductionOrder) => {
+    await confirmProductionOrderWithReservation({
+      orderId: ord.id,
+      sourceWarehouseId: ord.sourceWarehouseId || 'wh-new',
+      destWarehouseId: ord.destWarehouseId || 'wh-new',
+    });
+    await onRefresh();
+    setSelectedOrder((prev) =>
+      prev && prev.id === ord.id ? { ...prev, reservedConfirmed: true } : prev
+    );
+  };
+
+  const handleCompleteDoneOrder = async (ord: ProductionOrder) => {
+    await closeOrCutProductionOrder({
+      orderId: ord.id,
+      targetStatus: 'DONE',
+      cutReason: 'ปิดจบครบจากหน้าแผนการผลิต',
+    });
+    setSelectedOrder(null);
     await onRefresh();
   };
 
@@ -399,6 +435,38 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         </div>
       </div>
 
+      {/* Inline Mold Conflict Edit Error */}
+      {scheduleAlert && (
+        <div className="no-print bg-red-50 border border-red-300 rounded-lg px-4 py-3 text-xs text-red-900 flex items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+            {scheduleAlert}
+          </span>
+          <button
+            type="button"
+            onClick={() => setScheduleAlert(null)}
+            className="px-2 py-0.5 border border-red-300 rounded hover:bg-red-100 cursor-pointer"
+          >
+            ปิด
+          </button>
+        </div>
+      )}
+
+      {/* Mold Overlap Conflict Alert Banner */}
+      {moldConflicts.length > 0 && (
+        <div className="no-print bg-red-50 border border-red-300 rounded-lg p-3.5 text-xs text-red-950 space-y-1.5">
+          <div className="font-bold text-red-800 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+            แจ้งเตือนแม่พิมพ์ซ้อนทับข้ามเครื่อง ({moldConflicts.length} จุด) — แม่พิมพ์เดียวกันห้ามรันพร้อมกัน
+          </div>
+          <ul className="list-disc pl-5 space-y-0.5 text-red-900">
+            {moldConflicts.slice(0, 6).map((c) => (
+              <li key={c.id}>{c.message}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* GANTT VIEW */}
       {viewMode === 'GANTT' && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -442,14 +510,21 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                   เครื่องจักร
                 </div>
                 <div className="flex-1 grid grid-cols-14">
-                  {ganttDays.map((d) => (
-                    <div
-                      key={d}
-                      className="px-1 py-2 text-center text-[11px] font-semibold border-r border-slate-300/70 font-mono-num"
-                    >
-                      {formatThaiShortDate(d)}
-                    </div>
-                  ))}
+                  {ganttDays.map((d) => {
+                    const holName = holidayMap.get(d);
+                    return (
+                      <div
+                        key={d}
+                        title={holName ? `วันหยุดโรงงาน: ${holName}` : undefined}
+                        className={`px-1 py-2 text-center text-[11px] font-semibold border-r border-slate-300/70 font-mono-num ${
+                          holName ? 'bg-red-100 text-red-900' : ''
+                        }`}
+                      >
+                        {formatThaiShortDate(d)}
+                        {holName && <div className="text-[9px] font-normal truncate">หยุด</div>}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -725,10 +800,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                setLogModalOrder(ord);
-                                setLogQty('');
-                              }}
+                              onClick={() => openLogModalForOrder(ord)}
                               className="px-2 py-0.5 text-[11px] bg-slate-900 text-white rounded hover:bg-slate-700 cursor-pointer"
                             >
                               +ยอดผลิต
@@ -829,10 +901,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div>
                 <label htmlFor="edit-shift-hrs" className="block text-slate-600 mb-1">
-                  ชั่วโมงเดินเครื่อง/กะ (10 หรือ 12 ชม.)
+                  ชม.เดินเครื่อง/กะ
                 </label>
                 <input
                   id="edit-shift-hrs"
@@ -848,8 +920,34 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                 />
               </div>
               <div>
+                <label htmlFor="edit-run-mode" className="block text-slate-600 mb-1">
+                  โหมดเดินเครื่อง (13)
+                </label>
+                <select
+                  id="edit-run-mode"
+                  value={selectedOrder.runModeId ?? ''}
+                  onChange={(e) => {
+                    const rm = runModes.find((r) => r.id === e.target.value);
+                    void handleInlineFieldUpdate(selectedOrder, {
+                      runModeId: e.target.value || undefined,
+                      shiftHours: rm?.hoursPerShift ?? selectedOrder.shiftHours,
+                    });
+                  }}
+                  className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
+                >
+                  <option value="">กำหนดเอง</option>
+                  {runModes
+                    .filter((r) => !r.isDeleted)
+                    .map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.hoursPerShift} ชม.)
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
                 <label htmlFor="edit-setup-hrs" className="block text-slate-600 mb-1">
-                  เวลา Setup แม่พิมพ์ (ชม.)
+                  Setup (ชม.)
                 </label>
                 <input
                   id="edit-setup-hrs"
@@ -864,6 +962,44 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono-num"
                 />
               </div>
+              <div>
+                <label htmlFor="edit-changeover-min" className="block text-slate-600 mb-1">
+                  เปลี่ยนโมลด์ (นาที)
+                </label>
+                <input
+                  id="edit-changeover-min"
+                  type="number"
+                  min={0}
+                  defaultValue={selectedOrder.moldChangeoverMin ?? 0}
+                  onBlur={(e) => {
+                    const v = Number(e.target.value);
+                    if (v >= 0 && v !== (selectedOrder.moldChangeoverMin ?? 0)) {
+                      void handleInlineFieldUpdate(selectedOrder, { moldChangeoverMin: v });
+                    }
+                  }}
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono-num"
+                />
+              </div>
+            </div>
+
+            <div className="text-xs flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded">
+              <div>
+                <span className="text-slate-600">สถานะจองสต็อก BOM: </span>
+                {selectedOrder.reservedConfirmed ? (
+                  <span className="font-semibold text-emerald-700">ยืนยันจองสต็อกแล้ว</span>
+                ) : (
+                  <span className="text-amber-700 font-medium">ยังไม่ยืนยันจองสต็อก</span>
+                )}
+              </div>
+              {selectedOrder.status !== 'DONE' && selectedOrder.status !== 'CUT' && (
+                <button
+                  type="button"
+                  onClick={() => void handleQuickConfirmOrder(selectedOrder)}
+                  className="px-2.5 py-1 text-[11px] font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded cursor-pointer"
+                >
+                  {selectedOrder.reservedConfirmed ? 'อัปเดตยอดจอง BOM' : 'ยืนยัน & จองสต็อกทันที'}
+                </button>
+              )}
             </div>
 
             <div className="text-xs">
@@ -908,24 +1044,34 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
               <div className="flex items-center gap-2">
                 {selectedOrder.status !== 'DONE' && selectedOrder.status !== 'CUT' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCutModalOrder(selectedOrder);
-                      setSelectedOrder(null);
-                    }}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border border-slate-300 text-slate-800 rounded hover:bg-slate-50 cursor-pointer"
-                  >
-                    <Scissors className="w-3.5 h-3.5" /> ตัดจบ
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleCompleteDoneOrder(selectedOrder)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border border-emerald-300 bg-emerald-50 text-emerald-800 rounded hover:bg-emerald-100 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> ปิดจบครบ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCutModalOrder(selectedOrder);
+                        setSelectedOrder(null);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border border-slate-300 text-slate-800 rounded hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Scissors className="w-3.5 h-3.5" /> ตัดจบ
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
                   onClick={() => {
-                    setLogModalOrder(selectedOrder);
+                    const ord = selectedOrder;
                     setSelectedOrder(null);
+                    openLogModalForOrder(ord);
                   }}
-                  className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-semibold bg-red-800 hover:bg-red-900 text-white rounded cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-semibold bg-[#991B1B] hover:bg-red-900 text-white rounded cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" /> บันทึกยอดผลิตจริง
                 </button>
@@ -979,10 +1125,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-3 gap-3 text-xs">
               <div>
                 <label htmlFor="dp-qty" className="block font-medium text-slate-700 mb-1">
-                  ยอดผลิตได้จริง (ชิ้น/ใบ)
+                  ยอดของดี (Good) *
                 </label>
                 <input
                   id="dp-qty"
@@ -996,8 +1142,22 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                 />
               </div>
               <div>
+                <label htmlFor="dp-scrap" className="block font-medium text-slate-700 mb-1">
+                  ของเสีย (Scrap)
+                </label>
+                <input
+                  id="dp-scrap"
+                  type="number"
+                  min={0}
+                  value={logScrapQty}
+                  onChange={(e) => setLogScrapQty(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded font-mono-num"
+                />
+              </div>
+              <div>
                 <label htmlFor="dp-ct" className="block font-medium text-slate-700 mb-1">
-                  Cycle Time จริง (วินาที)
+                  Cycle Time (วิ)
                 </label>
                 <input
                   id="dp-ct"
@@ -1011,22 +1171,45 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               </div>
             </div>
 
-            <div className="text-xs">
-              <label htmlFor="dp-wh" className="block font-medium text-slate-700 mb-1">
-                รับเข้าคลัง
-              </label>
-              <select
-                id="dp-wh"
-                value={logWarehouse}
-                onChange={(e) => setLogWarehouse(e.target.value)}
-                className="w-full px-2.5 py-2 border border-slate-300 rounded"
-              >
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.code} ({w.name})
-                  </option>
-                ))}
-              </select>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label htmlFor="dp-src-wh" className="block font-medium text-slate-700 mb-1">
+                  คลังตัดเบิก RM/พรีฟอร์ม
+                </label>
+                <select
+                  id="dp-src-wh"
+                  value={logSourceWarehouse}
+                  onChange={(e) => setLogSourceWarehouse(e.target.value)}
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.code} ({w.name})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="dp-wh" className="block font-medium text-slate-700 mb-1">
+                  คลังรับเข้า FG
+                </label>
+                <select
+                  id="dp-wh"
+                  value={logWarehouse}
+                  onChange={(e) => setLogWarehouse(e.target.value)}
+                  className="w-full px-2.5 py-2 border border-slate-300 rounded"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.code} ({w.name})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded text-[11px] text-slate-600">
+              เมื่อบันทึก ระบบจะรับยอดของดีเข้าคลัง FG ตัดสต็อกวัตถุดิบ/พรีฟอร์มตาม BOM (ของดี + ของเสีย) และปลดยอดจองอัตโนมัติ
             </div>
 
             <div className="text-xs">

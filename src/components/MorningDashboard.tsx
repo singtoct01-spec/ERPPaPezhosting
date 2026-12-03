@@ -11,28 +11,38 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  AppSettings,
   BomItem,
+  ColorMaster,
   DataHealthFilter,
+  FactoryHoliday,
   ImportBatch,
+  Machine,
   MasterTabKey,
   Mold,
+  NavTab,
   Product,
   ProductionOrder,
   RawMaterial,
   ResinFormula,
   StockLedger,
   Warehouse,
+  Workforce,
 } from '../types/erp';
 import { computeDataHealth } from '../domain/dataHealth';
 import {
   computeMaterialShortages,
   computeStockBalances,
+  computeUnifiedInventoryBalances,
 } from '../domain/stock';
+import { computeStockRunwayProjections, computeTimePhasedMrp } from '../domain/mrp';
 import {
+  computeShiftWorkforceStatus,
+  detectMoldConflicts,
   detectScheduleAnomalies,
   getOrderDiffHours,
 } from '../domain/scheduling';
-import { formatThaiDateTime } from '../utils/thaiDate';
+import { formatThaiDate, formatThaiDateTime } from '../utils/thaiDate';
 import { formatNum, ORDER_STATUS_META } from './ErpBadges';
 
 interface MorningDashboardProps {
@@ -45,7 +55,12 @@ interface MorningDashboardProps {
   ledger: StockLedger[];
   orders: ProductionOrder[];
   importBatches: ImportBatch[];
-  onNavigate: (tab: 'dashboard' | 'schedule' | 'orders' | 'stock' | 'import' | 'master' | 'reports') => void;
+  colors?: ColorMaster[];
+  machines?: Machine[];
+  holidays?: FactoryHoliday[];
+  workforce?: Workforce[];
+  settings?: AppSettings | null;
+  onNavigate: (tab: NavTab) => void;
   onNavigateToMasterHealth: (tab: MasterTabKey, filter: DataHealthFilter) => void;
   onLoadDemo: () => Promise<void>;
   isLoadingDemo: boolean;
@@ -61,6 +76,11 @@ export const MorningDashboard: React.FC<MorningDashboardProps> = ({
   ledger,
   orders,
   importBatches,
+  colors = [],
+  machines = [],
+  holidays = [],
+  workforce = [],
+  settings = null,
   onNavigate,
   onNavigateToMasterHealth,
   onLoadDemo,
@@ -135,6 +155,61 @@ export const MorningDashboard: React.FC<MorningDashboardProps> = ({
       .filter((b) => b.status === 'COMMITTED')
       .reduce((s, b) => s + b.warningsCount, 0);
   }, [importBatches]);
+
+  const unifiedBalances = useMemo(
+    () =>
+      computeUnifiedInventoryBalances({
+        products,
+        rawMaterials,
+        warehouses,
+        ledger,
+      }),
+    [products, rawMaterials, warehouses, ledger]
+  );
+
+  const urgentMrpCount = useMemo(() => {
+    const alerts = computeTimePhasedMrp({
+      rawMaterials,
+      products,
+      bomItems,
+      resinFormulas,
+      colors,
+      orders,
+      holidays,
+      balancesByCode: unifiedBalances.byCode,
+      startDateIso: '2026-12-01',
+    });
+    return alerts.filter((a) => a.urgency === 'OVERDUE' || a.urgency === 'URGENT').length;
+  }, [rawMaterials, products, bomItems, resinFormulas, colors, orders, holidays, unifiedBalances.byCode]);
+
+  const criticalRunwaySkus = useMemo(() => {
+    const proj = computeStockRunwayProjections({
+      products: products.filter((p) => p.type !== 'PREFORM'),
+      balancesById: unifiedBalances.byId,
+      orders,
+      molds,
+      machines,
+      holidays,
+      startDateIso: '2026-12-01',
+    });
+    return proj.filter((p) => p.dailyDemand > 0 && (p.urgency === 'CRITICAL' || p.urgency === 'WARNING'));
+  }, [products, unifiedBalances.byId, orders, molds, machines, holidays]);
+
+  const moldConflicts = useMemo(() => detectMoldConflicts(orders), [orders]);
+
+  const shiftRosterReport = useMemo(
+    () =>
+      computeShiftWorkforceStatus({
+        dateIso: '2026-12-01',
+        shift: 'DAY',
+        machines,
+        orders,
+        workforce,
+        holidays,
+        settings,
+      }),
+    [machines, orders, workforce, holidays, settings]
+  );
 
   const hasData = products.length > 0 || orders.length > 0;
 
@@ -258,6 +333,101 @@ export const MorningDashboard: React.FC<MorningDashboardProps> = ({
                 รายการผิดปกติที่รอตรวจสอบ
               </div>
             </div>
+          </div>
+
+          {/* Manufacturing Control & MRP Executive Alerts */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('bom_mrp')}
+              className={`p-4 text-left rounded-lg border transition-colors cursor-pointer ${
+                urgentMrpCount > 0
+                  ? 'bg-red-50/70 border-red-300 hover:bg-red-100/70'
+                  : 'bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <div className="text-xs text-slate-600">ใบขอซื้อ MRP ด่วน (Lead Time)</div>
+              <div
+                className={`mt-1 text-xl font-bold font-mono-num tabular-nums ${
+                  urgentMrpCount > 0 ? 'text-red-700' : 'text-emerald-700'
+                }`}
+              >
+                {formatNum(urgentMrpCount)} รายการ
+              </div>
+              <div className="mt-1 text-xs font-medium text-[#991B1B] inline-flex items-center gap-1">
+                ดูแผนสั่งซื้อ & BOM <ArrowRight className="w-3 h-3" />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('forecast')}
+              className={`p-4 text-left rounded-lg border transition-colors cursor-pointer ${
+                criticalRunwaySkus.length > 0
+                  ? 'bg-amber-50/70 border-amber-300 hover:bg-amber-100/70'
+                  : 'bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <div className="text-xs text-slate-600">SKU เสี่ยงสต็อกหมดใน 14 วัน</div>
+              <div
+                className={`mt-1 text-xl font-bold font-mono-num tabular-nums ${
+                  criticalRunwaySkus.length > 0 ? 'text-amber-800' : 'text-emerald-700'
+                }`}
+              >
+                {formatNum(criticalRunwaySkus.length)} SKU
+              </div>
+              <div className="mt-1 text-xs text-slate-500 truncate">
+                {criticalRunwaySkus[0]?.stockOutDate
+                  ? `เร็วสุด ${criticalRunwaySkus[0].product.code} (${formatThaiDate(criticalRunwaySkus[0].stockOutDate)})`
+                  : 'เปิดหน้าพยากรณ์ & What-If'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('schedule')}
+              className={`p-4 text-left rounded-lg border transition-colors cursor-pointer ${
+                moldConflicts.length > 0
+                  ? 'bg-red-50/70 border-red-300 hover:bg-red-100/70'
+                  : 'bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <div className="text-xs text-slate-600">แม่พิมพ์ชนกันข้ามเครื่อง</div>
+              <div
+                className={`mt-1 text-xl font-bold font-mono-num tabular-nums ${
+                  moldConflicts.length > 0 ? 'text-red-700' : 'text-emerald-700'
+                }`}
+              >
+                {formatNum(moldConflicts.length)} จุด
+              </div>
+              <div className="mt-1 text-xs font-medium text-[#991B1B] inline-flex items-center gap-1">
+                ตรวจคิวเครื่องจักร <ArrowRight className="w-3 h-3" />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('workforce_roster')}
+              className={`p-4 text-left rounded-lg border transition-colors cursor-pointer ${
+                shiftRosterReport.hasShortage
+                  ? 'bg-red-50/70 border-red-300 hover:bg-red-100/70'
+                  : 'bg-white border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <div className="text-xs text-slate-600">กำลังคนกะเช้า (เทียบเครื่องเดิน)</div>
+              <div
+                className={`mt-1 text-xl font-bold font-mono-num tabular-nums ${
+                  shiftRosterReport.hasShortage ? 'text-red-700' : 'text-emerald-700'
+                }`}
+              >
+                {shiftRosterReport.hasShortage
+                  ? `ขาด ${formatNum(shiftRosterReport.operatorShortfall || shiftRosterReport.understaffedMachines.length)} จุด`
+                  : `พร้อม ${formatNum(shiftRosterReport.availableOperators)} คน`}
+              </div>
+              <div className="mt-1 text-xs font-medium text-[#991B1B] inline-flex items-center gap-1">
+                จัดการตารางกะคนงาน <ArrowRight className="w-3 h-3" />
+              </div>
+            </button>
           </div>
 
           {/* Data Health Panel */}

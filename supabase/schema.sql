@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS public.raw_materials (
   category text NOT NULL DEFAULT 'เม็ดพลาสติก',
   unit text NOT NULL DEFAULT 'กก.',
   min_stock numeric NOT NULL DEFAULT 0,
+  lead_time_days integer NOT NULL DEFAULT 7,
+  moq numeric NOT NULL DEFAULT 0,
+  safety_buffer_days integer NOT NULL DEFAULT 2,
   supplier text NOT NULL DEFAULT '',
   note text NOT NULL DEFAULT '',
   is_active boolean NOT NULL DEFAULT true,
@@ -83,6 +86,8 @@ CREATE TABLE IF NOT EXISTS public.products (
   tis_standard text DEFAULT '',
   standard_note text NOT NULL DEFAULT '',
   min_stock numeric NOT NULL DEFAULT 0,
+  daily_demand numeric NOT NULL DEFAULT 0,
+  scrap_allowance_pct numeric NOT NULL DEFAULT 0,
   is_active boolean NOT NULL DEFAULT true,
   is_deleted boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -161,6 +166,12 @@ CREATE TABLE IF NOT EXISTS public.production_orders (
   is_insert boolean NOT NULL DEFAULT false,
   insert_reason text DEFAULT '',
   is_locked boolean NOT NULL DEFAULT false,
+  source_warehouse_id text DEFAULT 'wh-new',
+  dest_warehouse_id text DEFAULT 'wh-new',
+  reserved_confirmed boolean NOT NULL DEFAULT false,
+  run_mode_id text DEFAULT '',
+  mold_changeover_min numeric NOT NULL DEFAULT 0,
+  assigned_operators jsonb NOT NULL DEFAULT '[]'::jsonb,
   is_deleted boolean NOT NULL DEFAULT false,
   rev_label text NOT NULL DEFAULT 'REV.02',
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -313,6 +324,10 @@ CREATE TABLE IF NOT EXISTS public.app_settings (
   active_plan_rev text NOT NULL DEFAULT 'REV.02',
   plan_period_label text NOT NULL DEFAULT '30-06 ธันวาคม 2569',
   holidays jsonb NOT NULL DEFAULT '[]'::jsonb,
+  inj_machines_per_operator numeric NOT NULL DEFAULT 2,
+  blow_machines_per_operator numeric NOT NULL DEFAULT 1,
+  tf_machines_per_operator numeric NOT NULL DEFAULT 1,
+  require_mold_setter_per_shift boolean NOT NULL DEFAULT true,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -344,3 +359,29 @@ BEGIN
     EXECUTE format('CREATE POLICY "kpac_erp_full_access" ON public.%I FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);', tbl);
   END LOOP;
 END $$;
+
+-- ============================================================================
+-- IDEMPOTENT UPGRADE MIGRATION (Safe to run on existing KPAC Supabase DB)
+-- ============================================================================
+ALTER TABLE public.raw_materials
+  ADD COLUMN IF NOT EXISTS lead_time_days integer NOT NULL DEFAULT 7,
+  ADD COLUMN IF NOT EXISTS moq numeric NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS safety_buffer_days integer NOT NULL DEFAULT 2;
+
+ALTER TABLE public.products
+  ADD COLUMN IF NOT EXISTS daily_demand numeric NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS scrap_allowance_pct numeric NOT NULL DEFAULT 0;
+
+ALTER TABLE public.production_orders
+  ADD COLUMN IF NOT EXISTS source_warehouse_id text DEFAULT 'wh-new',
+  ADD COLUMN IF NOT EXISTS dest_warehouse_id text DEFAULT 'wh-new',
+  ADD COLUMN IF NOT EXISTS reserved_confirmed boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS run_mode_id text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS mold_changeover_min numeric NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS assigned_operators jsonb NOT NULL DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.app_settings
+  ADD COLUMN IF NOT EXISTS inj_machines_per_operator numeric NOT NULL DEFAULT 2,
+  ADD COLUMN IF NOT EXISTS blow_machines_per_operator numeric NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS tf_machines_per_operator numeric NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS require_mold_setter_per_shift boolean NOT NULL DEFAULT true;

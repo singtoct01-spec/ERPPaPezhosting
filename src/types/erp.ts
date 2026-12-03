@@ -21,6 +21,8 @@ export interface Product {
   tisStandard?: string;
   standardNote: string;
   minStock: number;
+  dailyDemand?: number;
+  scrapAllowancePct?: number;
   isActive: boolean;
   isDeleted?: boolean;
   createdAt: string;
@@ -34,6 +36,9 @@ export interface RawMaterial {
   category: string; // เม็ดพลาสติก, แม่สี, Scrap, บรรจุภัณฑ์
   unit: string;
   minStock: number;
+  leadTimeDays?: number;
+  moq?: number;
+  safetyBufferDays?: number;
   supplier: string;
   note: string;
   isActive: boolean;
@@ -129,7 +134,14 @@ export interface Warehouse {
   updatedAt: string;
 }
 
-export type StockTxnType = 'OPENING' | 'PRODUCED' | 'ISSUED' | 'ADJUST' | 'TRANSFER';
+export type StockTxnType =
+  | 'OPENING'
+  | 'PRODUCED'
+  | 'ISSUED'
+  | 'ADJUST'
+  | 'TRANSFER'
+  | 'RESERVE'
+  | 'RELEASE';
 export type LedgerSource = 'IMPORT_RECEIPT' | 'IMPORT_ISSUE' | 'IMPORT_MASTER' | 'MANUAL' | 'BOM_AUTO';
 
 export interface StockLedger {
@@ -214,6 +226,12 @@ export interface ProductionOrder {
   isInsert: boolean;
   insertReason?: string;
   isLocked: boolean;
+  sourceWarehouseId?: string;
+  destWarehouseId?: string;
+  reservedConfirmed?: boolean;
+  runModeId?: string;
+  moldChangeoverMin?: number;
+  assignedOperators?: string[];
   isDeleted?: boolean;
   revLabel: string;
   createdAt: string;
@@ -283,6 +301,10 @@ export interface AppSettings {
   activePlanRev: string;
   planPeriodLabel: string;
   holidays: string[]; // YYYY-MM-DD
+  injMachinesPerOperator?: number;
+  blowMachinesPerOperator?: number;
+  tfMachinesPerOperator?: number;
+  requireMoldSetterPerShift?: boolean;
   updatedAt: string;
 }
 
@@ -335,3 +357,15 @@ export type DataHealthFilter =
   | 'MISSING_MOLD_SPEC'
   | 'INVALID_RESIN_OR_RM'
   | 'MISSING_ORDER_MOLD';
+
+export type NavTab =
+  | 'dashboard'
+  | 'schedule'
+  | 'orders'
+  | 'stock'
+  | 'bom_mrp'
+  | 'forecast'
+  | 'workforce_roster'
+  | 'import'
+  | 'master'
+  | 'reports';

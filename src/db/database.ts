@@ -34,7 +34,13 @@ import {
   type SheetImportMode,
 } from '../parsers/masterWorkbookParser';
 import { buildSampleMasterWorkbookSheets } from '../parsers/masterTemplate';
-import { buildLedgerDedupKey, computeBottleBomDeduction } from '../domain/stock';
+import {
+  buildLedgerDedupKey,
+  computeBottleBomDeduction,
+  computeUnifiedInventoryBalances,
+  getJobOutstandingReservations,
+} from '../domain/stock';
+import { explodeMultiLevelBom } from '../domain/mrp';
 import { cascadeMachineQueue, recalculateOrderEnd } from '../domain/scheduling';
 import { getSupabaseClient, isSupabaseConfigured } from './supabaseClient';
 import { pushDbNotification, trackDbOperation } from './dbEvents';
@@ -316,6 +322,8 @@ export class KpacSupabaseDatabase {
       'tis_standard',
       'standard_note',
       'min_stock',
+      'daily_demand',
+      'scrap_allowance_pct',
       'is_active',
       'is_deleted',
       'created_at',
@@ -332,6 +340,9 @@ export class KpacSupabaseDatabase {
       'category',
       'unit',
       'min_stock',
+      'lead_time_days',
+      'moq',
+      'safety_buffer_days',
       'supplier',
       'note',
       'is_active',
@@ -518,6 +529,12 @@ export class KpacSupabaseDatabase {
     'is_insert',
     'insert_reason',
     'is_locked',
+    'source_warehouse_id',
+    'dest_warehouse_id',
+    'reserved_confirmed',
+    'run_mode_id',
+    'mold_changeover_min',
+    'assigned_operators',
     'is_deleted',
     'rev_label',
     'created_at',
@@ -581,6 +598,10 @@ export class KpacSupabaseDatabase {
     'active_plan_rev',
     'plan_period_label',
     'holidays',
+    'inj_machines_per_operator',
+    'blow_machines_per_operator',
+    'tf_machines_per_operator',
+    'require_mold_setter_per_shift',
     'updated_at',
   ]);
   planRevisions = new SupabaseTable<PlanRevisionSnapshot>('plan_revisions', [
@@ -648,6 +669,10 @@ export async function ensureBaseSetup(): Promise<void> {
       activePlanRev: 'REV.02',
       planPeriodLabel: '30-06 ธันวาคม 2569',
       holidays: [],
+      injMachinesPerOperator: 2,
+      blowMachinesPerOperator: 1,
+      tfMachinesPerOperator: 1,
+      requireMoldSetterPerShift: true,
       updatedAt: now,
     });
   }
@@ -1727,21 +1752,26 @@ export async function undoAuditLogEntry(auditId: string): Promise<boolean> {
 }
 
 export async function adjustStockEntry(params: {
-  product: Product;
+  product: { id: string; code: string; name: string };
+  itemKind?: 'PRODUCT' | 'RAW_MATERIAL';
   warehouseId: string;
   deltaQty: number;
   date: string;
   reason: string;
+  txnType?: 'ADJUST' | 'PRODUCED' | 'ISSUED' | 'OPENING';
 }): Promise<void> {
   const now = new Date().toISOString();
-  const docNo = `ADJ-${Date.now().toString().slice(-6)}`;
+  const txnType = params.txnType ?? 'ADJUST';
+  const prefix = txnType === 'PRODUCED' ? 'IN' : txnType === 'ISSUED' ? 'OUT' : 'ADJ';
+  const docNo = `${prefix}-${Date.now().toString().slice(-6)}`;
   const entry: StockLedger = {
     id: uid('led'),
     date: params.date,
+    itemKind: params.itemKind ?? 'PRODUCT',
     productId: params.product.id,
     productCode: params.product.code,
     warehouseId: params.warehouseId,
-    txnType: 'ADJUST',
+    txnType,
     qty: params.deltaQty,
     refDocNo: docNo,
     refJobNo: '',
@@ -1755,10 +1785,291 @@ export async function adjustStockEntry(params: {
   await db.stockLedger.add(entry);
   await addAuditLog({
     actor: 'เจ้าหน้าที่วางแผนผลิต',
-    action: 'STOCK_ADJUST',
-    entityType: 'Product',
+    action: `STOCK_${txnType}`,
+    entityType: params.itemKind === 'RAW_MATERIAL' ? 'RawMaterial' : 'Product',
     entityId: params.product.id,
-    detail: `ปรับยอดสต๊อก ${params.product.code} (${params.product.name}) ${params.deltaQty > 0 ? '+' : ''}${params.deltaQty} | เหตุผล: ${params.reason}`,
+    detail: `${txnType === 'PRODUCED' ? 'รับเข้า' : txnType === 'ISSUED' ? 'เบิกออก' : 'ปรับยอด'} ${params.product.code} (${params.product.name}) ${params.deltaQty > 0 ? '+' : ''}${params.deltaQty} | เหตุผล: ${params.reason}`,
+  });
+}
+
+export async function recordWarehouseTransfer(params: {
+  item: { id: string; code: string; name: string; itemKind: 'PRODUCT' | 'RAW_MATERIAL' };
+  fromWarehouseId: string;
+  toWarehouseId: string;
+  qty: number;
+  date: string;
+  reason: string;
+}): Promise<void> {
+  if (params.qty <= 0 || params.fromWarehouseId === params.toWarehouseId) {
+    throw new Error('จำนวนโอนย้ายต้องมากกว่า 0 และคลังต้นทาง/ปลายทางต้องไม่ซ้ำกัน');
+  }
+  const now = new Date().toISOString();
+  const docNo = `TRF-${Date.now().toString().slice(-6)}`;
+  const outEntry: StockLedger = {
+    id: uid('led'),
+    date: params.date,
+    itemKind: params.item.itemKind,
+    productId: params.item.id,
+    productCode: params.item.code,
+    warehouseId: params.fromWarehouseId,
+    txnType: 'TRANSFER',
+    qty: -Math.abs(params.qty),
+    refDocNo: docNo,
+    refJobNo: '',
+    remark: `โอนย้ายออก -> ${params.toWarehouseId}: ${params.reason}`,
+    source: 'MANUAL',
+    importBatchId: 'manual',
+    dedupKey: `${docNo}-OUT|${params.item.id}|${params.fromWarehouseId}|${-params.qty}|${now}`,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const inEntry: StockLedger = {
+    id: uid('led'),
+    date: params.date,
+    itemKind: params.item.itemKind,
+    productId: params.item.id,
+    productCode: params.item.code,
+    warehouseId: params.toWarehouseId,
+    txnType: 'TRANSFER',
+    qty: Math.abs(params.qty),
+    refDocNo: docNo,
+    refJobNo: '',
+    remark: `โอนย้ายเข้า <- ${params.fromWarehouseId}: ${params.reason}`,
+    source: 'MANUAL',
+    importBatchId: 'manual',
+    dedupKey: `${docNo}-IN|${params.item.id}|${params.toWarehouseId}|${params.qty}|${now}`,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await db.stockLedger.bulkPut([outEntry, inEntry]);
+  await addAuditLog({
+    actor: 'เจ้าหน้าที่วางแผนผลิต',
+    action: 'STOCK_TRANSFER',
+    entityType: params.item.itemKind === 'RAW_MATERIAL' ? 'RawMaterial' : 'Product',
+    entityId: params.item.id,
+    detail: `โอนย้ายคลัง ${params.item.code} (${params.item.name}) จำนวน ${params.qty.toLocaleString()} จาก ${params.fromWarehouseId} ไป ${params.toWarehouseId}`,
+  });
+}
+
+export async function releaseRemainingJobReservations(params: {
+  order: ProductionOrder;
+  date: string;
+  reason: string;
+}): Promise<number> {
+  const ledger = await db.stockLedger.toArray();
+  const outstanding = getJobOutstandingReservations(params.order.jobNo, ledger);
+  if (outstanding.length === 0) return 0;
+
+  const now = new Date().toISOString();
+  const docNo = `REL-${params.order.jobNo}-${Date.now().toString().slice(-4)}`;
+  const releases: StockLedger[] = outstanding.map((res, idx) => ({
+    id: uid('led'),
+    date: params.date,
+    itemKind: res.itemKind,
+    productId: res.productId,
+    productCode: res.productCode,
+    warehouseId: res.warehouseId,
+    txnType: 'RELEASE',
+    qty: -Math.abs(Number(res.reservedRemaining.toFixed(3))),
+    refDocNo: docNo,
+    refJobNo: params.order.jobNo,
+    remark: params.reason,
+    source: 'BOM_AUTO',
+    importBatchId: 'auto-release',
+    dedupKey: `${docNo}|${idx}|${res.productCode}|${res.warehouseId}|${now}`,
+    createdAt: now,
+    updatedAt: now,
+  }));
+
+  await db.stockLedger.bulkPut(releases);
+  return releases.length;
+}
+
+export async function confirmProductionOrderWithReservation(params: {
+  orderId: string;
+  sourceWarehouseId: string;
+  destWarehouseId: string;
+  scrapAllowancePct?: number;
+}): Promise<{ reservedCount: number; hasShortage: boolean }> {
+  const order = await db.productionOrders.get(params.orderId);
+  if (!order) throw new Error('ไม่พบใบสั่งผลิต');
+
+  const now = new Date().toISOString();
+  const todayIso = now.slice(0, 10);
+
+  // Release any previous reservations on this job before re-locking
+  await releaseRemainingJobReservations({
+    order,
+    date: todayIso,
+    reason: `ปรับยอดจองสต็อกใหม่ (${order.jobNo})`,
+  });
+
+  const [products, rawMaterials, bomItems, resinFormulas, colors, warehouses, ledger] =
+    await Promise.all([
+      db.products.toArray(),
+      db.rawMaterials.toArray(),
+      db.bomItems.toArray(),
+      db.resinFormulas.toArray(),
+      db.colors.toArray(),
+      db.warehouses.toArray(),
+      db.stockLedger.toArray(),
+    ]);
+
+  const prod =
+    products.find((p) => !p.isDeleted && (p.id === order.productId || p.code === order.productCode)) ??
+    products.find((p) => !p.isDeleted && p.moldCode.toUpperCase() === order.moldCode.toUpperCase());
+
+  let reservedCount = 0;
+  let hasShortage = false;
+
+  if (prod) {
+    const remainingTarget = Math.max(0, order.targetQty - order.producedQty);
+    const { byCode } = computeUnifiedInventoryBalances({
+      products,
+      rawMaterials,
+      warehouses,
+      ledger,
+    });
+    const bomRes = explodeMultiLevelBom({
+      product: prod,
+      targetQty: remainingTarget,
+      colorOverride: order.color || order.preformOrColorRaw,
+      scrapAllowancePct: params.scrapAllowancePct ?? prod.scrapAllowancePct ?? 0,
+      products,
+      rawMaterials,
+      bomItems,
+      resinFormulas,
+      colors,
+      balancesByCode: byCode,
+      warehouseFilterId: params.sourceWarehouseId,
+    });
+
+    hasShortage = bomRes.hasAnyShortage;
+    const docNo = `RES-${order.jobNo}`;
+    const reserveRows: StockLedger[] = bomRes.allLines
+      .filter((line) => line.requiredQty > 0)
+      .map((line, idx) => ({
+        id: uid('led'),
+        date: todayIso,
+        itemKind: line.itemKind,
+        productId: line.itemId,
+        productCode: line.itemCode,
+        warehouseId: params.sourceWarehouseId,
+        txnType: 'RESERVE',
+        qty: line.requiredQty,
+        refDocNo: docNo,
+        refJobNo: order.jobNo,
+        remark: `จองสต็อกใบสั่งผลิต ${order.jobNo} (${order.machineCode})`,
+        source: 'BOM_AUTO',
+        importBatchId: 'auto-reserve',
+        dedupKey: `${docNo}|${idx}|${line.itemCode}|${params.sourceWarehouseId}|${now}`,
+        createdAt: now,
+        updatedAt: now,
+      }));
+
+    if (reserveRows.length > 0) {
+      await db.stockLedger.bulkPut(reserveRows);
+      reservedCount = reserveRows.length;
+    }
+  }
+
+  await db.productionOrders.update(order.id, {
+    sourceWarehouseId: params.sourceWarehouseId,
+    destWarehouseId: params.destWarehouseId,
+    reservedConfirmed: true,
+    status: order.status === 'DRAFT' ? 'PLANNED' : order.status,
+    updatedAt: now,
+  });
+
+  await addAuditLog({
+    actor: 'เจ้าหน้าที่วางแผนผลิต',
+    action: 'CONFIRM_ORDER_RESERVE',
+    entityType: 'ProductionOrder',
+    entityId: order.id,
+    detail: `ยืนยันใบสั่งผลิต ${order.jobNo} & จองสต็อก ${reservedCount} รายการ (เบิก: ${params.sourceWarehouseId} -> รับ FG: ${params.destWarehouseId})${hasShortage ? ' [มีรายการสต็อกติดลบ]' : ''}`,
+  });
+
+  return { reservedCount, hasShortage };
+}
+
+export async function closeOrCutProductionOrder(params: {
+  orderId: string;
+  targetStatus: 'DONE' | 'CUT';
+  cutReason?: string;
+  createRemainderOrder?: boolean;
+}): Promise<void> {
+  const orders = await db.productionOrders.toArray();
+  const target = orders.find((o) => o.id === params.orderId);
+  if (!target) return;
+
+  const now = new Date().toISOString();
+  const todayIso = now.slice(0, 10);
+  const cleanReason = params.cutReason?.trim() || (params.targetStatus === 'DONE' ? 'ปิดจบงานครบ' : 'ตัดจบงาน');
+
+  const closedOrd: ProductionOrder = {
+    ...target,
+    status: params.targetStatus,
+    rawStatusText: params.targetStatus === 'DONE' ? 'ครบ' : 'ตัดจบ',
+    cutReason: params.targetStatus === 'CUT' ? cleanReason : target.cutReason,
+    remark: `${target.remark ? target.remark + ' | ' : ''}${params.targetStatus === 'DONE' ? 'ปิดจบ' : 'ตัดจบ'}: ${cleanReason}`,
+    actualEnd: now.slice(0, 16),
+    updatedAt: now,
+  };
+
+  const nextOrders = orders.map((o) => (o.id === closedOrd.id ? closedOrd : o));
+  const shortfall = Math.max(0, target.targetQty - target.producedQty);
+  if (params.targetStatus === 'CUT' && params.createRemainderOrder && shortfall > 0) {
+    const maxSeq = Math.max(
+      0,
+      ...orders.filter((o) => o.machineCode === target.machineCode).map((o) => o.seq)
+    );
+    nextOrders.push({
+      ...target,
+      id: `ord-rem-${Date.now().toString(36)}`,
+      jobNo: `${target.jobNo}-R`,
+      seq: maxSeq + 1,
+      targetQty: shortfall,
+      producedQty: 0,
+      remainingQty: -shortfall,
+      status: 'PLANNED',
+      rawStatusText: '',
+      reservedConfirmed: false,
+      plannedStart: target.plannedEnd,
+      plannedEnd: target.plannedEnd,
+      remark: `ผลิตยอดค้างต่อจาก ${target.jobNo} (${cleanReason})`,
+      isInsert: true,
+      isLocked: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  const [holidays, runModes, molds, products] = await Promise.all([
+    db.factoryHolidays.toArray(),
+    db.runModes.toArray(),
+    db.molds.toArray(),
+    db.products.toArray(),
+  ]);
+  const cascaded = cascadeMachineQueue(nextOrders, target.machineCode, undefined, {
+    holidays,
+    runModes,
+    molds,
+    products,
+  });
+  await db.productionOrders.bulkPut(cascaded);
+
+  const releasedCount = await releaseRemainingJobReservations({
+    order: target,
+    date: todayIso,
+    reason: `คืนยอดจองคงเหลืออัตโนมัติ (${params.targetStatus === 'DONE' ? 'ครบ' : 'ตัดจบ'} ${target.jobNo})`,
+  });
+
+  await addAuditLog({
+    actor: 'เจ้าหน้าที่วางแผนผลิต',
+    action: params.targetStatus === 'DONE' ? 'COMPLETE_ORDER' : 'CUT_ORDER',
+    entityType: 'ProductionOrder',
+    entityId: target.id,
+    detail: `${params.targetStatus === 'DONE' ? 'ปิดจบครบ' : 'ตัดจบ'}ใบสั่ง ${target.jobNo} (คืนยอดจอง ${releasedCount} รายการ)`,
   });
 }
 
@@ -1767,17 +2078,38 @@ export async function recordDailyProductionEntry(params: {
   date: string;
   shift: 'DAY' | 'NIGHT';
   producedQty: number;
+  scrapQty?: number;
   ctActual: number | null;
   warehouseId: string;
+  sourceWarehouseId?: string;
   note: string;
 }): Promise<void> {
   const order = await db.productionOrders.get(params.orderId);
   if (!order) return;
   const now = new Date().toISOString();
-  const allProducts = await db.products.toArray();
+  const goodQty = Math.max(0, params.producedQty);
+  const scrapQty = Math.max(0, params.scrapQty ?? 0);
+  const totalConsumedUnits = goodQty + scrapQty;
+  const destWhId = params.warehouseId || order.destWarehouseId || 'wh-new';
+  const sourceWhId = params.sourceWarehouseId || order.sourceWarehouseId || 'wh-new';
+
+  const [allProducts, rawMaterials, bomItems, resinFormulas, colors, warehouses, ledger, holidays, runModes, molds] =
+    await Promise.all([
+      db.products.toArray(),
+      db.rawMaterials.toArray(),
+      db.bomItems.toArray(),
+      db.resinFormulas.toArray(),
+      db.colors.toArray(),
+      db.warehouses.toArray(),
+      db.stockLedger.toArray(),
+      db.factoryHolidays.toArray(),
+      db.runModes.toArray(),
+      db.molds.toArray(),
+    ]);
+
   const prod =
-    allProducts.find((p) => p.id === order.productId || p.code === order.productCode) ??
-    allProducts.find((p) => p.moldCode.toUpperCase() === order.moldCode.toUpperCase());
+    allProducts.find((p) => !p.isDeleted && (p.id === order.productId || p.code === order.productCode)) ??
+    allProducts.find((p) => !p.isDeleted && p.moldCode.toUpperCase() === order.moldCode.toUpperCase());
 
   const dpId = uid('dp');
   const docNo = `DP-${params.date.replace(/-/g, '')}-${dpId.slice(-4)}`;
@@ -1791,84 +2123,215 @@ export async function recordDailyProductionEntry(params: {
     orderId: order.id,
     jobNo: order.jobNo,
     productCode: prod?.code ?? '',
-    producedQty: params.producedQty,
+    producedQty: goodQty,
+    scrapQty,
     ctActual: params.ctActual,
     note: params.note,
     createdAt: now,
     updatedAt: now,
   });
 
-  if (prod) {
-    await db.stockLedger.add({
-      id: uid('led'),
-      date: params.date,
-      productId: prod.id,
-      productCode: prod.code,
-      warehouseId: params.warehouseId,
-      txnType: 'PRODUCED',
-      qty: params.producedQty,
-      ctActual: params.ctActual,
-      refDocNo: docNo,
-      refJobNo: order.jobNo,
-      remark: params.note || `บันทึกผลิต ${order.machineCode} กะ${params.shift === 'DAY' ? 'เช้า' : 'ดึก'}`,
-      source: 'MANUAL',
-      importBatchId: 'manual',
-      dedupKey: `${docNo}|${prod.id}|${params.warehouseId}|${params.producedQty}|${now}`,
-      createdAt: now,
-      updatedAt: now,
-    });
+  const ledgerBatch: StockLedger[] = [];
 
-    const settings = await db.settings.get('default');
-    if (settings?.autoDeductPreformBom) {
-      const bom = computeBottleBomDeduction(order, params.producedQty, allProducts);
-      if (bom) {
-        await db.stockLedger.add({
-          id: uid('led'),
-          date: params.date,
-          productId: bom.preformProduct.id,
-          productCode: bom.preformProduct.code,
-          warehouseId: params.warehouseId,
-          txnType: 'ISSUED',
-          qty: -bom.deductQty,
-          refDocNo: `BOM-${docNo}`,
-          refJobNo: order.jobNo,
-          remark: `ตัดสต๊อกพรีฟอร์มอัตโนมัติ (${order.jobNo})`,
-          source: 'BOM_AUTO',
-          importBatchId: 'manual',
-          dedupKey: `BOM-${docNo}|${bom.preformProduct.id}|${params.warehouseId}|${-bom.deductQty}|${now}`,
-          createdAt: now,
-          updatedAt: now,
+  if (prod) {
+    // 1. Add Good Qty FG to Destination Warehouse
+    if (goodQty > 0) {
+      ledgerBatch.push({
+        id: uid('led'),
+        date: params.date,
+        itemKind: 'PRODUCT',
+        productId: prod.id,
+        productCode: prod.code,
+        warehouseId: destWhId,
+        txnType: 'PRODUCED',
+        qty: goodQty,
+        ctActual: params.ctActual,
+        refDocNo: docNo,
+        refJobNo: order.jobNo,
+        remark:
+          params.note ||
+          `รับ FG เข้าคลังจากผลิต ${order.machineCode} กะ${params.shift === 'DAY' ? 'เช้า' : 'ดึก'} (ของดี ${goodQty.toLocaleString()}${scrapQty > 0 ? `, ของเสีย ${scrapQty.toLocaleString()}` : ''})`,
+        source: 'MANUAL',
+        importBatchId: 'manual',
+        dedupKey: `${docNo}-FG|${prod.id}|${destWhId}|${goodQty}|${now}`,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    // 2. Auto-deduct actual consumed RM/Preforms for (Good + Scrap) * BOM and release proportional Reserved Stock
+    if (totalConsumedUnits > 0) {
+      const { byCode } = computeUnifiedInventoryBalances({
+        products: allProducts,
+        rawMaterials,
+        warehouses,
+        ledger,
+      });
+
+      const bomRes = explodeMultiLevelBom({
+        product: prod,
+        targetQty: totalConsumedUnits,
+        colorOverride: order.color || order.preformOrColorRaw,
+        scrapAllowancePct: 0, // Actual scrapQty is already counted explicitly
+        products: allProducts,
+        rawMaterials,
+        bomItems,
+        resinFormulas,
+        colors,
+        balancesByCode: byCode,
+        warehouseFilterId: sourceWhId,
+      });
+
+      const outstandingJobRes = getJobOutstandingReservations(order.jobNo, ledger);
+      const resByItem = new Map(
+        outstandingJobRes.map((r) => [`${r.productCode.toUpperCase()}||${r.warehouseId}`, r.reservedRemaining])
+      );
+
+      // Deduct direct materials consumed by this machine's operation:
+      // - For Blow/Set products (Tier 1 Preforms/Caps/Packaging)
+      // - For Injection/Cup products (Tier 2 Resin/Masterbatch + Tier 1 packaging if any)
+      const isDirectBlow = ['AB', 'IB', 'B'].includes(order.machineCode.replace(/\d+.*/, ''));
+      const linesToDeduct = isDirectBlow
+        ? bomRes.tier1Lines
+        : [...bomRes.tier1Lines, ...bomRes.tier2Lines];
+
+      // Fallback if Blow job had no Tier 1 lines from BOM
+      if (isDirectBlow && linesToDeduct.length === 0) {
+        const legacyBom = computeBottleBomDeduction(order, totalConsumedUnits, allProducts);
+        if (legacyBom) {
+          ledgerBatch.push({
+            id: uid('led'),
+            date: params.date,
+            itemKind: 'PRODUCT',
+            productId: legacyBom.preformProduct.id,
+            productCode: legacyBom.preformProduct.code,
+            warehouseId: sourceWhId,
+            txnType: 'ISSUED',
+            qty: -legacyBom.deductQty,
+            refDocNo: `BOM-${docNo}`,
+            refJobNo: order.jobNo,
+            remark: `ตัดสต็อกพรีฟอร์มอัตโนมัติ (ดี+เสีย = ${totalConsumedUnits.toLocaleString()})`,
+            source: 'BOM_AUTO',
+            importBatchId: 'manual',
+            dedupKey: `BOM-${docNo}|${legacyBom.preformProduct.id}|${sourceWhId}|${-legacyBom.deductQty}|${now}`,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      } else {
+        linesToDeduct.forEach((line, idx) => {
+          if (line.requiredQty <= 0) return;
+          const outQty = Number(line.requiredQty.toFixed(3));
+          ledgerBatch.push({
+            id: uid('led'),
+            date: params.date,
+            itemKind: line.itemKind,
+            productId: line.itemId,
+            productCode: line.itemCode,
+            warehouseId: sourceWhId,
+            txnType: 'ISSUED',
+            qty: -outQty,
+            refDocNo: `BOM-${docNo}`,
+            refJobNo: order.jobNo,
+            remark: `ตัดสต็อกจริง (ดี ${goodQty.toLocaleString()} + เสีย ${scrapQty.toLocaleString()}) งาน ${order.jobNo}`,
+            source: 'BOM_AUTO',
+            importBatchId: 'manual',
+            dedupKey: `BOM-${docNo}|${idx}|${line.itemCode}|${sourceWhId}|${-outQty}|${now}`,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          const resKey = `${line.itemCode.toUpperCase()}||${sourceWhId}`;
+          const resAvail = resByItem.get(resKey) ?? 0;
+          if (resAvail > 0) {
+            const releaseQty = Math.min(resAvail, outQty);
+            resByItem.set(resKey, resAvail - releaseQty);
+            ledgerBatch.push({
+              id: uid('led'),
+              date: params.date,
+              itemKind: line.itemKind,
+              productId: line.itemId,
+              productCode: line.itemCode,
+              warehouseId: sourceWhId,
+              txnType: 'RELEASE',
+              qty: -Number(releaseQty.toFixed(3)),
+              refDocNo: `REL-${docNo}`,
+              refJobNo: order.jobNo,
+              remark: `ปลดยอดจองตามยอดผลิตจริง (${order.jobNo})`,
+              source: 'BOM_AUTO',
+              importBatchId: 'manual',
+              dedupKey: `REL-${docNo}|${idx}|${line.itemCode}|${sourceWhId}|${-releaseQty}|${now}`,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
         });
       }
     }
+  }
+
+  if (ledgerBatch.length > 0) {
+    await db.stockLedger.bulkPut(ledgerBatch);
   }
 
   const prevProduced = order.producedQty;
   const updatedOrder = recalculateOrderEnd(
     {
       ...order,
-      producedQty: prevProduced + params.producedQty,
+      sourceWarehouseId: sourceWhId,
+      destWarehouseId: destWhId,
+      producedQty: prevProduced + goodQty,
       updatedAt: now,
     },
-    `${params.date}T${params.shift === 'DAY' ? '20:00' : '08:00'}`
+    `${params.date}T${params.shift === 'DAY' ? '20:00' : '08:00'}`,
+    { holidays, runModes, molds, products: allProducts }
   );
 
   const allOrders = await db.productionOrders.toArray();
   const nextOrders = cascadeMachineQueue(
     allOrders.map((o) => (o.id === order.id ? updatedOrder : o)),
     order.machineCode,
-    `${params.date}T${params.shift === 'DAY' ? '20:00' : '08:00'}`
+    `${params.date}T${params.shift === 'DAY' ? '20:00' : '08:00'}`,
+    { holidays, runModes, molds, products: allProducts }
   );
   await db.productionOrders.bulkPut(nextOrders);
+
+  // If this production entry completed the job (`DONE`), release any leftover Reserved Stock
+  if (updatedOrder.status === 'DONE') {
+    await releaseRemainingJobReservations({
+      order: updatedOrder,
+      date: params.date,
+      reason: `คืนยอดจองคงเหลืออัตโนมัติหลังผลิตครบ (${order.jobNo})`,
+    });
+  }
 
   await addAuditLog({
     actor: 'เจ้าหน้าที่วางแผนผลิต',
     action: 'LOG_DAILY_PRODUCTION',
     entityType: 'ProductionOrder',
     entityId: order.id,
-    detail: `บันทึกยอดผลิต ${order.jobNo} (${order.machineCode}): +${params.producedQty.toLocaleString()} (รวม ${updatedOrder.producedQty.toLocaleString()})`,
+    detail: `บันทึกยอดผลิต ${order.jobNo} (${order.machineCode}): ของดี +${goodQty.toLocaleString()}${scrapQty > 0 ? `, ของเสีย ${scrapQty.toLocaleString()}` : ''} (รวม ${updatedOrder.producedQty.toLocaleString()})`,
     beforeValue: String(prevProduced),
     afterValue: String(updatedOrder.producedQty),
+  });
+}
+
+export async function updateProductDailyDemand(productId: string, dailyDemand: number): Promise<void> {
+  const now = new Date().toISOString();
+  await db.products.update(productId, {
+    dailyDemand: Math.max(0, dailyDemand),
+    updatedAt: now,
+  });
+}
+
+export async function updateRawMaterialMrpFields(
+  rmId: string,
+  patch: { leadTimeDays?: number; moq?: number; safetyBufferDays?: number; minStock?: number }
+): Promise<void> {
+  const now = new Date().toISOString();
+  await db.rawMaterials.update(rmId, {
+    ...patch,
+    updatedAt: now,
   });
 }
 
