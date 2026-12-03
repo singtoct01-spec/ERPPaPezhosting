@@ -1,0 +1,8 @@
+{
+  "name": "Remix KPAC ERP — วางแผนผลิตและสต๊อก",
+  "description": "ระบบ ERP วางแผนการผลิต คำนวณสต๊อกคงเหลือ และจัดการใบสั่งผลิตสำหรับบริษัท เคแพค อินดัสทรี จำกัด (KPAC)",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
